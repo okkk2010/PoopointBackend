@@ -1,29 +1,49 @@
+/** Only fixed validation text is safe to include in startup logs. */
+export class ConfigurationError extends Error {
+  constructor(field, message) {
+    super(message);
+    this.name = 'ConfigurationError';
+    this.code = 'CONFIGURATION_INVALID';
+    this.field = field;
+  }
+}
+
+function parseOrigin(value, field, message) {
+  try { return new URL(value); }
+  catch { throw new ConfigurationError(field, message); }
+}
+
 function integer(value, fallback, name, maximum = 65535) {
   const parsed = value === undefined || value === '' ? fallback : Number(value);
   if (!Number.isInteger(parsed) || parsed < 1 || parsed > maximum) {
-    throw new Error(`${name} must be an integer between 1 and ${maximum}.`);
+    throw new ConfigurationError(name, `${name} must be an integer between 1 and ${maximum}.`);
   }
   return parsed;
 }
 
 export function createApiConfig(environment = process.env) {
   const publicAppOrigin = environment.PUBLIC_APP_ORIGIN || 'http://127.0.0.1:5173';
-  const origin = new URL(publicAppOrigin);
+  const publicOriginMessage = 'PUBLIC_APP_ORIGIN must be an HTTP(S) origin without a path or trailing slash.';
+  const origin = parseOrigin(publicAppOrigin, 'PUBLIC_APP_ORIGIN', publicOriginMessage);
   if (!['http:', 'https:'].includes(origin.protocol) || origin.origin !== publicAppOrigin) {
-    throw new Error('PUBLIC_APP_ORIGIN must be an HTTP(S) origin without a path.');
+    throw new ConfigurationError('PUBLIC_APP_ORIGIN', publicOriginMessage);
   }
   const allowedOrigins = [...new Set([
     publicAppOrigin,
     ...(environment.ALLOWED_ORIGINS || 'http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:4173,http://localhost:4173,http://127.0.0.1:5174,http://localhost:5174,http://127.0.0.1:4174,http://localhost:4174,http://127.0.0.1:3000,http://localhost:3000').split(',').map((value) => value.trim()).filter(Boolean),
   ])];
   for (const value of allowedOrigins) {
-    if (new URL(value).origin !== value) throw new Error('ALLOWED_ORIGINS must contain exact origins.');
+    const message = 'ALLOWED_ORIGINS must contain comma-separated HTTP(S) origins without paths or trailing slashes.';
+    const allowedOrigin = parseOrigin(value, 'ALLOWED_ORIGINS', message);
+    if (!['http:', 'https:'].includes(allowedOrigin.protocol) || allowedOrigin.origin !== value) {
+      throw new ConfigurationError('ALLOWED_ORIGINS', message);
+    }
   }
   const cookieSecureSetting = environment.COOKIE_SECURE || undefined;
   const cookieSecure = cookieSecureSetting === undefined
     ? origin.protocol === 'https:' : cookieSecureSetting === 'true';
   if (cookieSecureSetting !== undefined && !['true', 'false'].includes(cookieSecureSetting)) {
-    throw new Error('COOKIE_SECURE must be true or false.');
+    throw new ConfigurationError('COOKIE_SECURE', 'COOKIE_SECURE must be true or false.');
   }
   return {
     publicAppOrigin, allowedOrigins, cookieSecure,
@@ -53,7 +73,7 @@ export function loadConfig(environment = process.env) {
     database.database = environment.PGDATABASE || environment.POSTGRES_DB || 'poopoint';
     database.user = environment.PGUSER || environment.POSTGRES_USER || 'poopoint';
     database.password = environment.PGPASSWORD || environment.POSTGRES_PASSWORD;
-    if (!database.password) throw new Error('Set PGPASSWORD or POSTGRES_PASSWORD for the database.');
+    if (!database.password) throw new ConfigurationError('PGPASSWORD', 'Set PGPASSWORD or POSTGRES_PASSWORD for the database.');
   }
 
   return {
