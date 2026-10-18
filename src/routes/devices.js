@@ -1,0 +1,223 @@
+import { Router } from 'express';
+import { ApiError, asyncHandler, json } from '../lib/http.js';
+import { authenticateUser } from '../lib/auth.js';
+import { retryableTransaction } from '../lib/db.js';
+import { hashToken, newToken, readCookie, setSessionCookie, uuid } from '../lib/security.js';
+import { parsePage, pageRows } from '../lib/pagination.js';
+import { lockLinkScope, reconcileLinks, requireCurrentAuth, endLinks, userLinkDto } from '../services/links.js';
+
+export function validateLocation(value) {
+  if (value === undefined || value === null) {
+    throw new ApiError(400, 'DEVICE_LOCATION_REQUIRED', '기기의 현재 위치가 필요해요.');
+  }
+  const validTime = typeof value.capturedAt === 'string'
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(value.capturedAt)
+    && Number.isFinite(Date.parse(value.capturedAt))
+    && Number(value.capturedAt.slice(0, 4)) >= 1
+    && new Date(value.capturedAt).toISOString().slice(0, 19) === value.capturedAt.slice(0, 19);
+  if (typeof value !== 'object' || Array.isArray(value)
+      || typeof value.latitude !== 'number' || !Number.isFinite(value.latitude) || Math.abs(value.latitude) > 90
+      || typeof value.longitude !== 'number' || !Number.isFinite(value.longitude) || Math.abs(value.longitude) > 180
+      || (value.accuracyMeters !== undefined
+        && (typeof value.accuracyMeters !== 'number' || !Number.isFinite(value.accuracyMeters) || value.accuracyMeters < 0))
+      || !validTime) {
+    throw new ApiError(400, 'DEVICE_LOCATION_INVALID', '올바른 기기 위치와 취득 시각을 보내 주세요.');
+  }
+  return { ...value, accuracyMeters: value.accuracyMeters ?? null };
+}
+
+export function deviceDto(device, { publicView = false } = {}) {
+  const data = {
+    id: device.id,
+    stationId: device.station_id,
+    name: device.name,
+    status: device.status,
+    location: device.latitude === null ? null : {
+      latitude: device.latitude,
+      longitude: device.longitude,
+      accuracyMeters: device.location_accuracy_meters,
+      capturedAt: device.location_captured_at,
+      updatedAt: device.location_updated_at,
+      source: device.location_source,
+    },
+  };
+  if (!publicView) data.isMapVisible = device.is_map_visible;
+  return data;
+}
+
+function qrDto(device, config) {
+  const url = new URL('/connect', config.publicAppOrigin);
+  url.searchParams.set('token', device.qr_token);
+  return { token: device.qr_token, url: url.toString() };
+}
+
+function publicCondition(alias = 'd') {
+  return `${alias}.registered_at IS NOT NULL AND ${alias}.status = 'ACTIVE'
+    AND ${alias}.is_map_visible AND ${alias}.latitude BETWEEN -90 AND 90
+    AND ${alias}.longitude BETWEEN -180 AND 180`;
+}
+
+async function authenticateDevice(pool, request, config) {
+  const token = readCookie(request, config.deviceCookieName);
+  if (!token) throw new ApiError(401, 'DEVICE_UNAUTHENTICATED', '기기 등록이 필요해요.');
+  const credential = (await pool.query(`SELECT c.id AS credential_id, d.* FROM device_credentials c
+    JOIN devices d ON d.id = c.device_id
+    WHERE c.token_hash = $1 AND c.revoked_at IS NULL AND c.expires_at > clock_timestamp()`, [hashToken(token)])).rows[0];
+  if (!credential) throw new ApiError(401, 'DEVICE_UNAUTHENTICATED', '기기 인증이 만료되었어요. 운영자에게 재등록을 요청해 주세요.');
+  if (credential.status !== 'ACTIVE') throw new ApiError(403, 'DEVICE_DISABLED', '사용 중지된 기기예요.');
+  return credential;
+}
+
+export function createDevicesRouter({ pool, config }) {
+  const router = Router();
+  router.use((_request, response, next) => {
+    response.set('Cache-Control', 'no-store');
+    next();
+  });
+
+  router.post('/device-auth/register', asyncHandler(async (request, response) => {
+    const location = validateLocation(request.body?.location);
+    const code = request.body?.enrollmentCode;
+    if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{12,128}$/.test(code.trim())) {
+      throw new ApiError(400, 'ENROLLMENT_INVALID', '올바른 등록 코드를 입력해 주세요.');
+    }
+    const deviceInfo = request.body?.deviceInfo;
+    if (deviceInfo !== undefined && (deviceInfo === null || typeof deviceInfo !== 'object' || Array.isArray(deviceInfo))) {
+      throw new ApiError(400, 'INVALID_INPUT', '기기 정보는 객체로 보내 주세요.');
+    }
+    const token = newToken();
+    const device = await retryableTransaction(pool, async (client) => {
+      const enrollment = (await client.query('SELECT id, device_id FROM device_enrollments WHERE code_hash = $1', [hashToken(code.trim())])).rows[0];
+      if (!enrollment) throw new ApiError(400, 'ENROLLMENT_INVALID', '등록 코드를 확인해 주세요.');
+      const currentDevice = (await client.query('SELECT * FROM devices WHERE id = $1 FOR UPDATE', [enrollment.device_id])).rows[0];
+      const currentCode = (await client.query(`SELECT *, expires_at <= clock_timestamp() AS expired
+        FROM device_enrollments WHERE id = $1 FOR UPDATE`, [enrollment.id])).rows[0];
+      if (currentCode.used_at) throw new ApiError(409, 'ENROLLMENT_ALREADY_USED', '이미 사용한 등록 코드예요.');
+      if (currentCode.expired) throw new ApiError(410, 'ENROLLMENT_EXPIRED', '등록 코드가 만료되었어요.');
+      if (currentDevice.status !== 'ACTIVE') throw new ApiError(409, 'DEVICE_UNAVAILABLE', '등록할 수 없는 기기예요.');
+      const credential = (await client.query(`SELECT id FROM device_credentials
+        WHERE device_id = $1 AND revoked_at IS NULL FOR UPDATE`, [currentDevice.id])).rows[0];
+      if (credential) throw new ApiError(409, 'DEVICE_ALREADY_REGISTERED', '운영자 재바인딩이 필요한 기기예요.');
+      const saved = (await client.query(`UPDATE devices SET
+        latitude = CASE WHEN registered_at IS NULL THEN $2 ELSE latitude END,
+        longitude = CASE WHEN registered_at IS NULL THEN $3 ELSE longitude END,
+        location_accuracy_meters = CASE WHEN registered_at IS NULL THEN $4 ELSE location_accuracy_meters END,
+        location_captured_at = CASE WHEN registered_at IS NULL THEN $5 ELSE location_captured_at END,
+        location_updated_at = CASE WHEN registered_at IS NULL THEN clock_timestamp() ELSE location_updated_at END,
+        location_source = CASE WHEN registered_at IS NULL THEN 'DEVICE' ELSE location_source END,
+        registered_at = COALESCE(registered_at, clock_timestamp()), updated_at = clock_timestamp()
+        WHERE id = $1 RETURNING *`, [currentDevice.id, location.latitude, location.longitude, location.accuracyMeters, location.capturedAt])).rows[0];
+      await client.query(`INSERT INTO device_credentials (device_id, token_hash, expires_at, device_info)
+        VALUES ($1, $2, clock_timestamp() + ($3 * interval '1 millisecond'), $4)`,
+      [saved.id, hashToken(token), config.deviceSessionMs, deviceInfo ?? null]);
+      await client.query('UPDATE device_enrollments SET used_at = clock_timestamp() WHERE id = $1', [enrollment.id]);
+      await client.query(`UPDATE device_enrollments SET expires_at = GREATEST(created_at, clock_timestamp())
+        WHERE device_id = $1 AND id <> $2 AND used_at IS NULL AND expires_at > clock_timestamp()`, [saved.id, enrollment.id]);
+      return saved;
+    });
+    setSessionCookie(response, config.deviceCookieName, token, { maxAgeMs: config.deviceSessionMs, path: '/api', secure: config.cookieSecure });
+    json(response, { device: deviceDto(device), qr: qrDto(device, config) }, 201);
+  }));
+
+  router.get('/device-auth/me', asyncHandler(async (request, response) => {
+    const device = await authenticateDevice(pool, request, config);
+    json(response, { device: deviceDto(device), qr: qrDto(device, config) });
+  }));
+
+  router.get('/device/connection', asyncHandler(async (request, response) => {
+    const credential = await authenticateDevice(pool, request, config);
+    const result = await retryableTransaction(pool, async (client) => {
+      const scope = await lockLinkScope(client, { deviceIds: [credential.id] });
+      const device = scope.devices.find((row) => row.id === credential.id);
+      // Rebinding or disabling may have happened after the initial cookie lookup.
+      const validCredential = (await client.query(`SELECT id FROM device_credentials
+        WHERE id = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp() FOR UPDATE`, [credential.credential_id])).rows[0];
+      if (!validCredential) throw new ApiError(401, 'DEVICE_UNAUTHENTICATED', '기기 인증이 만료되었어요.');
+      if (device.status !== 'ACTIVE') throw new ApiError(403, 'DEVICE_DISABLED', '사용 중지된 기기예요.');
+      const links = await reconcileLinks(client, scope.deviceIds);
+      const link = links.find((row) => row.device_id === device.id);
+      if (!link) return { device: deviceDto(device), link: null };
+      const user = (await client.query('SELECT id, nickname, point_balance FROM users WHERE id = $1', [link.user_id])).rows[0];
+      return { device: deviceDto(device), link: {
+        id: link.id, status: 'LINKED', linkedAt: link.linked_at, expiresAt: link.link_expires_at,
+        user: { id: user.id, nickname: user.nickname }, pointBalance: user.point_balance,
+      } };
+    });
+    json(response, result);
+  }));
+
+  router.get('/devices', asyncHandler(async (request, response) => {
+    const { limit, cursor } = parsePage(request.query);
+    const rows = (await pool.query(`SELECT d.*, d.created_at::text AS cursor_created_at FROM devices d WHERE ${publicCondition()}
+      ${cursor ? 'AND (d.created_at, d.id) < ($2::timestamptz, $3::uuid)' : ''}
+      ORDER BY d.created_at DESC, d.id DESC LIMIT $1`,
+    cursor ? [limit + 1, cursor.createdAt, cursor.id] : [limit + 1])).rows;
+    json(response, pageRows(rows, limit, (row) => deviceDto(row, { publicView: true })));
+  }));
+
+  router.get('/devices/:id', asyncHandler(async (request, response) => {
+    if (!uuid(request.params.id)) throw new ApiError(404, 'NOT_FOUND', '기기를 찾을 수 없어요.');
+    const device = (await pool.query(`SELECT d.* FROM devices d WHERE d.id = $1 AND ${publicCondition()}`, [request.params.id])).rows[0];
+    if (!device) throw new ApiError(404, 'NOT_FOUND', '기기를 찾을 수 없어요.');
+    json(response, deviceDto(device, { publicView: true }));
+  }));
+
+  router.post('/device-links/claim', asyncHandler(async (request, response) => {
+    const auth = await authenticateUser(pool, request, { config });
+    const token = request.body?.token;
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(token)) {
+      throw new ApiError(400, 'QR_INVALID', '올바른 기기 QR을 스캔해 주세요.');
+    }
+    const result = await retryableTransaction(pool, async (client) => {
+      const target = (await client.query('SELECT id FROM devices WHERE qr_token = $1', [token])).rows[0];
+      if (!target) {
+        const revoked = (await client.query('SELECT 1 FROM device_qr_revocations WHERE token_hash = $1', [hashToken(token)])).rowCount;
+        throw new ApiError(revoked ? 410 : 400, revoked ? 'QR_REVOKED' : 'QR_INVALID', revoked ? '교체된 QR이에요. 현재 QR을 스캔해 주세요.' : '올바른 기기 QR을 스캔해 주세요.');
+      }
+      const scope = await lockLinkScope(client, { deviceIds: [target.id], userIds: [auth.userId] });
+      const device = scope.devices.find((row) => row.id === target.id);
+      if (device.qr_token !== token) throw new ApiError(410, 'QR_REVOKED', '교체된 QR이에요. 현재 QR을 스캔해 주세요.');
+      if (device.status !== 'ACTIVE' || !device.registered_at) throw new ApiError(409, 'DEVICE_UNAVAILABLE', '현재 사용할 수 없는 기기예요.');
+      await requireCurrentAuth(client, auth);
+      const active = await reconcileLinks(client, scope.deviceIds);
+      let link = active.find((row) => row.device_id === device.id);
+      if (link && link.auth_session_id !== auth.id) throw new ApiError(409, 'DEVICE_IN_USE', '다른 연결이 사용 중이에요.');
+      if (!link && active.some((row) => row.user_id === auth.userId)) throw new ApiError(409, 'ACTIVE_LINK_EXISTS', '기존 기기 연결을 먼저 해제해 주세요.');
+      if (!link) {
+        link = (await client.query(`INSERT INTO device_link_sessions (device_id, user_id, auth_session_id, link_expires_at)
+          VALUES ($1, $2, $3, clock_timestamp() + ($4 * interval '1 millisecond')) RETURNING *`,
+        [device.id, auth.userId, auth.id, config.linkMs])).rows[0];
+        await client.query('INSERT INTO device_occupancies (device_id, active_link_id) VALUES ($1, $2)', [device.id, link.id]);
+      }
+      const user = (await client.query('SELECT id, nickname, point_balance FROM users WHERE id = $1', [auth.userId])).rows[0];
+      return { link: await userLinkDto(client, link), user: { id: user.id, nickname: user.nickname }, pointBalance: user.point_balance };
+    });
+    json(response, result);
+  }));
+
+  router.get('/device-links/current', asyncHandler(async (request, response) => {
+    const auth = await authenticateUser(pool, request, { config });
+    const link = await retryableTransaction(pool, async (client) => {
+      const scope = await lockLinkScope(client, { userIds: [auth.userId] });
+      await requireCurrentAuth(client, auth);
+      const active = await reconcileLinks(client, scope.deviceIds);
+      return userLinkDto(client, active.find((row) => row.auth_session_id === auth.id));
+    });
+    json(response, { link });
+  }));
+
+  router.delete('/device-links/current', asyncHandler(async (request, response) => {
+    const auth = await authenticateUser(pool, request, { config });
+    if (!uuid(request.query.linkId)) throw new ApiError(400, 'INVALID_INPUT', '해제할 연결 ID가 필요해요.');
+    const linkId = request.query.linkId.toLowerCase();
+    await retryableTransaction(pool, async (client) => {
+      const scope = await lockLinkScope(client, { userIds: [auth.userId] });
+      await requireCurrentAuth(client, auth);
+      const active = await reconcileLinks(client, scope.deviceIds);
+      const link = active.find((row) => row.id === linkId && row.auth_session_id === auth.id);
+      if (link) await endLinks(client, [link]);
+    });
+    response.status(204).end();
+  }));
+  return router;
+}
