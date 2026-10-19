@@ -175,9 +175,12 @@ curl -fsS http://127.0.0.1:3000/api/health
 | 공개 지도 | `/api/devices`, `/api/devices/:id` |
 | 디바이스 등록·상태 | `/api/device-auth/register`, `/api/device-auth/me`, `/api/device/connection` |
 | 사용자 QR 연결 | `/api/device-links/claim`, `/api/device-links/current` |
+| 연결 기기 배출·보상 | `POST /api/device-links/current/discharge` (`{ linkId }`) |
 | 상품·교환·쿠폰 | `/api/shop/products`, `/api/redemptions`, `/api/redemptions/:id`, `/api/coupons`, `/api/coupons/:id` |
 
 응답은 `{ data }` 또는 `{ error: { code, message } }`입니다. 변경 요청의 출처를 검사하며 가입·로그인·등록에는 기본 IP/경로별 분당 60회 제한을 적용합니다. 현재 제한 카운터는 API 프로세스별이며 여러 서버 배포 시 공통 게이트웨이 제한도 구성해야 합니다. 세션 기간·연결 유지 시간은 `.env.example`의 설정으로 조절합니다.
+
+배출 요청은 현재 사용자 인증 세션의 유효한 연결에만 서버에서 20~50P를 무작위 지급하고, 포인트 원장 저장과 기기 연결 해제를 한 트랜잭션으로 처리합니다. 응답은 `{ reward: { amount, transactionId }, pointBalance, linkId }`입니다. 같은 세션에서 같은 `linkId`로 재시도하면 최초 보상과 현재 잔액을 반환하며 중복 지급하거나 새 연결을 해제하지 않습니다. 만료·해제된 미지급 연결과 다른 사용자·세션의 연결은 `409 DEVICE_LINK_NOT_ACTIVE`로 거절합니다. 이 API는 앱에서의 배출 완료 처리이며 실제 자판기·센서 동작을 검증하지 않습니다.
 
 `pnpm test`는 HTTP/검증 테스트를 실행합니다. `TEST_DATABASE_URL`을 지정하면 실제 PostgreSQL 통합 테스트도 실행하며 각 테스트가 생성한 고유 스키마만 사용·정리합니다. 검증 범위는 가입 지급 중복, 로그인 교체, 포인트 원장·페이지 조회, 교환 중복·잔액 초과, 디바이스 등록·위치 검증·정보 공개 범위·동시 점유·만료·지연 해제·QR 교체·재바인딩입니다. 실제 휴대폰의 위치 권한·카메라·홈 화면 설치 검수는 별도로 수행합니다.
 

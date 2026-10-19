@@ -263,3 +263,110 @@ test('public device pagination retains PostgreSQL timestamp precision without sk
   assert.equal(ids.size, 5);
   assert.equal((await request('/devices?limit=51')).status, 400);
 });
+
+test('discharge persists a reward between 20 and 50 points and releases the connection atomically', integrationTestOptions, async (t) => {
+  const { pool, device, auth, claim, request } = await setup(t);
+  const target = await device();
+  const user = await auth();
+  let balance = 5000;
+  for (let index = 0; index < 5; index++) {
+    const link = (await claim(target, user)).data.link;
+    const result = await request('/device-links/current/discharge', {
+      method: 'POST', cookie: user.cookie, body: { linkId: link.id },
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.data.linkId, link.id);
+    assert.ok(Number.isInteger(result.data.reward.amount));
+    assert.ok(result.data.reward.amount >= 20 && result.data.reward.amount <= 50);
+    balance += result.data.reward.amount;
+    assert.equal(result.data.pointBalance, balance);
+    const ledger = (await pool.query('SELECT * FROM point_transactions WHERE id = $1', [result.data.reward.transactionId])).rows[0];
+    assert.equal(ledger.type, 'DISCHARGE_REWARD');
+    assert.equal(ledger.amount, result.data.reward.amount);
+    assert.equal(ledger.balance_after, balance);
+    assert.equal(ledger.event_key, `device-discharge:${link.id}`);
+    assert.equal((await request('/device-links/current', { cookie: user.cookie })).data.link, null);
+    assert.equal((await request('/device/connection', { cookie: target.cookie })).data.link, null);
+    assert.equal((await pool.query('SELECT status FROM device_link_sessions WHERE id = $1', [link.id])).rows[0].status, 'RELEASED');
+    assert.equal((await pool.query('SELECT count(*)::int AS count FROM device_occupancies')).rows[0].count, 0);
+  }
+  assert.equal((await request('/points', { cookie: user.cookie })).data.balance, balance);
+  const history = await request('/point-transactions?type=earn', { cookie: user.cookie });
+  assert.equal(history.data.items.length, 5);
+  assert.ok(history.data.items.every((item) => item.type === 'DISCHARGE_REWARD' && item.title === '배출 보상 포인트'));
+});
+
+test('concurrent discharge retries grant once and a delayed retry preserves a later connection', integrationTestOptions, async (t) => {
+  const { pool, device, auth, claim, request } = await setup(t);
+  const target = await device();
+  const user = await auth();
+  const link = (await claim(target, user)).data.link;
+  const discharge = () => request('/device-links/current/discharge', {
+    method: 'POST', cookie: user.cookie, body: { linkId: link.id },
+  });
+  const attempts = await Promise.all(Array.from({ length: 6 }, discharge));
+  assert.ok(attempts.every((result) => result.status === 200));
+  for (const result of attempts) assert.deepEqual(result.data, attempts[0].data);
+  assert.equal((await pool.query("SELECT count(*)::int AS count FROM point_transactions WHERE type = 'DISCHARGE_REWARD'")).rows[0].count, 1);
+  const next = (await claim(target, user)).data.link;
+  await pool.query('UPDATE users SET point_balance = point_balance + 7 WHERE id = $1', [user.user.id]);
+  const retry = await discharge();
+  assert.deepEqual(retry.data.reward, attempts[0].data.reward);
+  assert.equal(retry.data.pointBalance, attempts[0].data.pointBalance + 7);
+  assert.equal((await request('/device-links/current', { cookie: user.cookie })).data.link.id, next.id);
+  assert.equal((await request('/device/connection', { cookie: target.cookie })).data.link.id, next.id);
+});
+
+test('discharge rejects another user or session, expired and released links without granting points', integrationTestOptions, async (t) => {
+  const { pool, device, auth, claim, request } = await setup(t);
+  const target = await device();
+  const owner = await auth();
+  const outsider = await auth();
+  const otherSession = await auth(owner.user.id);
+  const link = (await claim(target, owner)).data.link;
+  const discharge = (cookie, linkId = link.id) => request('/device-links/current/discharge', {
+    method: 'POST', cookie, body: { linkId },
+  });
+  assert.equal((await discharge()).status, 401);
+  assert.equal((await discharge(owner.cookie, 'invalid')).error.code, 'INVALID_INPUT');
+  for (const cookie of [outsider.cookie, otherSession.cookie]) {
+    const result = await discharge(cookie);
+    assert.equal(result.status, 409);
+    assert.equal(result.error.code, 'DEVICE_LINK_NOT_ACTIVE');
+  }
+  await pool.query(`UPDATE device_link_sessions SET linked_at = now() - interval '2 hours',
+    link_expires_at = now() - interval '1 hour' WHERE id = $1`, [link.id]);
+  assert.equal((await discharge(owner.cookie)).error.code, 'DEVICE_LINK_NOT_ACTIVE');
+  const next = (await claim(target, owner)).data.link;
+  await request(`/device-links/current?linkId=${next.id}`, { method: 'DELETE', cookie: owner.cookie });
+  assert.equal((await discharge(owner.cookie, next.id)).error.code, 'DEVICE_LINK_NOT_ACTIVE');
+  assert.equal((await pool.query('SELECT count(*)::int AS count FROM point_transactions')).rows[0].count, 0);
+  assert.equal((await pool.query('SELECT point_balance FROM users WHERE id = $1', [owner.user.id])).rows[0].point_balance, 5000);
+
+  const valid = (await claim(target, owner)).data.link;
+  const granted = await discharge(owner.cookie, valid.id);
+  assert.equal(granted.status, 200);
+  assert.equal((await discharge(otherSession.cookie, valid.id)).error.code, 'DEVICE_LINK_NOT_ACTIVE');
+  assert.equal((await discharge(outsider.cookie, valid.id)).error.code, 'DEVICE_LINK_NOT_ACTIVE');
+  await retryableTransaction(pool, (client) => revokeAuthSession(client, owner.session.id));
+  assert.equal((await discharge(owner.cookie, valid.id)).status, 401);
+});
+
+test('a discharge ledger failure rolls back both the balance change and connection release', integrationTestOptions, async (t) => {
+  const { pool, device, auth, claim, request } = await setup(t);
+  const target = await device();
+  const user = await auth();
+  const link = (await claim(target, user)).data.link;
+  await pool.query(`CREATE FUNCTION reject_discharge() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'Injected ledger failure'; END; $$;
+    CREATE TRIGGER reject_discharge BEFORE INSERT ON point_transactions
+    FOR EACH ROW WHEN (NEW.type = 'DISCHARGE_REWARD') EXECUTE FUNCTION reject_discharge()`);
+  const result = await request('/device-links/current/discharge', {
+    method: 'POST', cookie: user.cookie, body: { linkId: link.id },
+  });
+  assert.equal(result.status, 500);
+  assert.equal((await pool.query('SELECT point_balance FROM users WHERE id = $1', [user.user.id])).rows[0].point_balance, 5000);
+  assert.equal((await pool.query('SELECT count(*)::int AS count FROM point_transactions')).rows[0].count, 0);
+  assert.equal((await request('/device-links/current', { cookie: user.cookie })).data.link.id, link.id);
+  assert.equal((await request('/device/connection', { cookie: target.cookie })).data.link.id, link.id);
+});

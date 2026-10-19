@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { randomInt } from 'node:crypto';
 import { ApiError, asyncHandler, json } from '../lib/http.js';
 import { authenticateUser } from '../lib/auth.js';
 import { retryableTransaction } from '../lib/db.js';
@@ -204,6 +205,42 @@ export function createDevicesRouter({ pool, config }) {
       return userLinkDto(client, active.find((row) => row.auth_session_id === auth.id));
     });
     json(response, { link });
+  }));
+
+  router.post('/device-links/current/discharge', asyncHandler(async (request, response) => {
+    const auth = await authenticateUser(pool, request, { config });
+    if (!uuid(request.body?.linkId)) throw new ApiError(400, 'INVALID_INPUT', '배출할 연결 ID가 필요해요.');
+    const linkId = request.body.linkId.toLowerCase();
+    const result = await retryableTransaction(pool, async (client) => {
+      const target = (await client.query(`SELECT device_id, user_id, auth_session_id
+        FROM device_link_sessions WHERE id = $1`, [linkId])).rows[0];
+      const inactive = () => new ApiError(409, 'DEVICE_LINK_NOT_ACTIVE', '유효한 디바이스 연결을 다시 확인해 주세요.');
+      if (!target || target.user_id !== auth.userId || target.auth_session_id !== auth.id) throw inactive();
+      // The original device remains part of the lock scope after a successful
+      // discharge, so simultaneous retries serialize with claims and releases.
+      const scope = await lockLinkScope(client, { deviceIds: [target.device_id], userIds: [auth.userId] });
+      await requireCurrentAuth(client, auth);
+      const eventKey = `device-discharge:${linkId}`;
+      const existing = (await client.query(`SELECT id, amount FROM point_transactions
+        WHERE event_key = $1 AND user_id = $2 AND type = 'DISCHARGE_REWARD'`, [eventKey, auth.userId])).rows[0];
+      if (existing) {
+        const user = (await client.query('SELECT point_balance FROM users WHERE id = $1', [auth.userId])).rows[0];
+        return { reward: { amount: existing.amount, transactionId: existing.id }, pointBalance: user.point_balance, linkId };
+      }
+      const active = await reconcileLinks(client, scope.deviceIds);
+      const link = active.find((row) => row.id === linkId && row.auth_session_id === auth.id);
+      if (!link) throw inactive();
+      const amount = randomInt(20, 51);
+      const user = (await client.query(`UPDATE users SET point_balance = point_balance + $2, updated_at = clock_timestamp()
+        WHERE id = $1 RETURNING point_balance`, [auth.userId, amount])).rows[0];
+      const transaction = (await client.query(`INSERT INTO point_transactions
+        (user_id, type, amount, balance_after, description, event_key)
+        VALUES ($1, 'DISCHARGE_REWARD', $2, $3, '배출 보상 포인트', $4) RETURNING id`,
+      [auth.userId, amount, user.point_balance, eventKey])).rows[0];
+      await endLinks(client, [link]);
+      return { reward: { amount, transactionId: transaction.id }, pointBalance: user.point_balance, linkId };
+    });
+    json(response, result);
   }));
 
   router.delete('/device-links/current', asyncHandler(async (request, response) => {

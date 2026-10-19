@@ -109,6 +109,24 @@ test('PostgreSQL protects nickname uniqueness, point balances and signup bonuses
   assert.equal((await pool.query('SELECT point_balance FROM users WHERE id = $1', [user.id])).rows[0].point_balance, 5000);
 });
 
+test('discharge migration permits only rewards from 20 through 50 and preserves existing point constraints', integrationTestOptions, async (t) => {
+  const { pool } = await isolatedDatabase(t);
+  await migrate(pool);
+  const user = (await pool.query(`INSERT INTO users (nickname, nickname_key) VALUES ('RewardUser', 'rewarduser') RETURNING id`)).rows[0];
+  const insert = (type, amount, event) => pool.query(`INSERT INTO point_transactions
+    (user_id, type, amount, balance_after, description, event_key)
+    VALUES ($1, $2, $3, 5000, 'Constraint check', $4)`, [user.id, type, amount, event]);
+  await insert('DISCHARGE_REWARD', 20, 'reward-min');
+  await insert('DISCHARGE_REWARD', 50, 'reward-max');
+  for (const amount of [0, 19, 51, -20]) {
+    await assert.rejects(insert('DISCHARGE_REWARD', amount, `invalid-reward:${amount}`), { code: '23514' });
+  }
+  await assert.rejects(insert('SIGNUP_BONUS', 20, 'invalid-signup'), { code: '23514' });
+  await assert.rejects(insert('SHOP_REDEMPTION', -20, 'missing-redemption'), { code: '23514' });
+  await assert.rejects(insert('UNKNOWN', 20, 'unknown-type'), { code: '23514' });
+  await assert.rejects(insert('DISCHARGE_REWARD', 20, 'reward-min'), { code: '23505' });
+});
+
 test('device registration requires a complete valid location and accepts zero coordinates', integrationTestOptions, async (t) => {
   const { pool } = await isolatedDatabase(t);
   await migrate(pool);

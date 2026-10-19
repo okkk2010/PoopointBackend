@@ -4,13 +4,13 @@ import { ApiError, asyncHandler, json } from '../lib/http.js';
 import { pageRows, parsePage } from '../lib/pagination.js';
 
 function transactionData(row) {
-  const signup = row.type === 'SIGNUP_BONUS';
+  const titles = { SIGNUP_BONUS: '가입 축하 포인트', SHOP_REDEMPTION: '상품 교환', DISCHARGE_REWARD: '배출 보상 포인트' };
   return {
     id: row.id,
     type: row.type,
     amount: row.amount,
     balanceAfter: row.balance_after,
-    title: signup ? '가입 축하 포인트' : '상품 교환',
+    title: titles[row.type],
     description: row.description,
     createdAt: row.created_at.toISOString(),
   };
