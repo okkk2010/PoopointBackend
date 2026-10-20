@@ -6,6 +6,7 @@ import { retryableTransaction } from '../lib/db.js';
 import { hashToken, newToken, readCookie, setSessionCookie, uuid } from '../lib/security.js';
 import { parsePage, pageRows } from '../lib/pagination.js';
 import { lockLinkScope, reconcileLinks, requireCurrentAuth, endLinks, userLinkDto } from '../services/links.js';
+import { recordActivity, recordFailedActivity } from '../services/activity.js';
 
 export function validateLocation(value) {
   if (value === undefined || value === null) {
@@ -106,7 +107,8 @@ export function createDevicesRouter({ pool, config }) {
         location_captured_at = CASE WHEN registered_at IS NULL THEN $5 ELSE location_captured_at END,
         location_updated_at = CASE WHEN registered_at IS NULL THEN clock_timestamp() ELSE location_updated_at END,
         location_source = CASE WHEN registered_at IS NULL THEN 'DEVICE' ELSE location_source END,
-        registered_at = COALESCE(registered_at, clock_timestamp()), updated_at = clock_timestamp()
+        registered_at = COALESCE(registered_at, clock_timestamp()),
+        updated_at = GREATEST(date_trunc('milliseconds', clock_timestamp()), updated_at + interval '1 millisecond')
         WHERE id = $1 RETURNING *`, [currentDevice.id, location.latitude, location.longitude, location.accuracyMeters, location.capturedAt])).rows[0];
       await client.query(`INSERT INTO device_credentials (device_id, token_hash, expires_at, device_info)
         VALUES ($1, $2, clock_timestamp() + ($3 * interval '1 millisecond'), $4)`,
@@ -164,35 +166,50 @@ export function createDevicesRouter({ pool, config }) {
   }));
 
   router.post('/device-links/claim', asyncHandler(async (request, response) => {
-    const auth = await authenticateUser(pool, request, { config });
-    const token = request.body?.token;
-    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(token)) {
-      throw new ApiError(400, 'QR_INVALID', '올바른 기기 QR을 스캔해 주세요.');
+    let auth;
+    let identifiedDeviceId = null;
+    let result;
+    try {
+      auth = await authenticateUser(pool, request, { config });
+      const token = request.body?.token;
+      if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(token)) {
+        throw new ApiError(400, 'QR_INVALID', '올바른 기기 QR을 스캔해 주세요.');
+      }
+      result = await retryableTransaction(pool, async (client) => {
+        identifiedDeviceId = null;
+        const target = (await client.query('SELECT id FROM devices WHERE qr_token = $1', [token])).rows[0];
+        if (!target) {
+          const revoked = (await client.query('SELECT 1 FROM device_qr_revocations WHERE token_hash = $1', [hashToken(token)])).rowCount;
+          throw new ApiError(revoked ? 410 : 400, revoked ? 'QR_REVOKED' : 'QR_INVALID', revoked ? '교체된 QR이에요. 현재 QR을 스캔해 주세요.' : '올바른 기기 QR을 스캔해 주세요.');
+        }
+        identifiedDeviceId = target.id;
+        const scope = await lockLinkScope(client, { deviceIds: [target.id], userIds: [auth.userId] });
+        const device = scope.devices.find((row) => row.id === target.id);
+        if (device.qr_token !== token) throw new ApiError(410, 'QR_REVOKED', '교체된 QR이에요. 현재 QR을 스캔해 주세요.');
+        if (device.status !== 'ACTIVE' || !device.registered_at) throw new ApiError(409, 'DEVICE_UNAVAILABLE', '현재 사용할 수 없는 기기예요.');
+        await requireCurrentAuth(client, auth);
+        const active = await reconcileLinks(client, scope.deviceIds);
+        let link = active.find((row) => row.device_id === device.id);
+        if (link && link.auth_session_id !== auth.id) throw new ApiError(409, 'DEVICE_IN_USE', '다른 연결이 사용 중이에요.');
+        if (!link && active.some((row) => row.user_id === auth.userId)) throw new ApiError(409, 'ACTIVE_LINK_EXISTS', '기존 기기 연결을 먼저 해제해 주세요.');
+        if (!link) {
+          link = (await client.query(`INSERT INTO device_link_sessions (device_id, user_id, auth_session_id, link_expires_at)
+            VALUES ($1, $2, $3, clock_timestamp() + ($4 * interval '1 millisecond')) RETURNING *, linked_at::text AS activity_occurred_at`,
+          [device.id, auth.userId, auth.id, config.linkMs])).rows[0];
+          await client.query('INSERT INTO device_occupancies (device_id, active_link_id) VALUES ($1, $2)', [device.id, link.id]);
+          await client.query(`UPDATE users SET last_device_access_at = (SELECT linked_at FROM device_link_sessions WHERE id = $2),
+            updated_at = GREATEST(date_trunc('milliseconds', clock_timestamp()), updated_at + interval '1 millisecond')
+            WHERE id = $1`, [auth.userId, link.id]);
+          await recordActivity(client, { userId: auth.userId, eventType: 'DEVICE_CLAIM',
+            occurredAt: link.activity_occurred_at, deviceId: device.id, linkId: link.id });
+        }
+        const user = (await client.query('SELECT id, nickname, point_balance FROM users WHERE id = $1', [auth.userId])).rows[0];
+        return { link: await userLinkDto(client, link), user: { id: user.id, nickname: user.nickname }, pointBalance: user.point_balance };
+      });
+    } catch (error) {
+      await recordFailedActivity(pool, { userId: auth?.userId, deviceId: identifiedDeviceId, eventType: 'DEVICE_CLAIM' }, error);
+      throw error;
     }
-    const result = await retryableTransaction(pool, async (client) => {
-      const target = (await client.query('SELECT id FROM devices WHERE qr_token = $1', [token])).rows[0];
-      if (!target) {
-        const revoked = (await client.query('SELECT 1 FROM device_qr_revocations WHERE token_hash = $1', [hashToken(token)])).rowCount;
-        throw new ApiError(revoked ? 410 : 400, revoked ? 'QR_REVOKED' : 'QR_INVALID', revoked ? '교체된 QR이에요. 현재 QR을 스캔해 주세요.' : '올바른 기기 QR을 스캔해 주세요.');
-      }
-      const scope = await lockLinkScope(client, { deviceIds: [target.id], userIds: [auth.userId] });
-      const device = scope.devices.find((row) => row.id === target.id);
-      if (device.qr_token !== token) throw new ApiError(410, 'QR_REVOKED', '교체된 QR이에요. 현재 QR을 스캔해 주세요.');
-      if (device.status !== 'ACTIVE' || !device.registered_at) throw new ApiError(409, 'DEVICE_UNAVAILABLE', '현재 사용할 수 없는 기기예요.');
-      await requireCurrentAuth(client, auth);
-      const active = await reconcileLinks(client, scope.deviceIds);
-      let link = active.find((row) => row.device_id === device.id);
-      if (link && link.auth_session_id !== auth.id) throw new ApiError(409, 'DEVICE_IN_USE', '다른 연결이 사용 중이에요.');
-      if (!link && active.some((row) => row.user_id === auth.userId)) throw new ApiError(409, 'ACTIVE_LINK_EXISTS', '기존 기기 연결을 먼저 해제해 주세요.');
-      if (!link) {
-        link = (await client.query(`INSERT INTO device_link_sessions (device_id, user_id, auth_session_id, link_expires_at)
-          VALUES ($1, $2, $3, clock_timestamp() + ($4 * interval '1 millisecond')) RETURNING *`,
-        [device.id, auth.userId, auth.id, config.linkMs])).rows[0];
-        await client.query('INSERT INTO device_occupancies (device_id, active_link_id) VALUES ($1, $2)', [device.id, link.id]);
-      }
-      const user = (await client.query('SELECT id, nickname, point_balance FROM users WHERE id = $1', [auth.userId])).rows[0];
-      return { link: await userLinkDto(client, link), user: { id: user.id, nickname: user.nickname }, pointBalance: user.point_balance };
-    });
     json(response, result);
   }));
 
@@ -231,13 +248,14 @@ export function createDevicesRouter({ pool, config }) {
       const link = active.find((row) => row.id === linkId && row.auth_session_id === auth.id);
       if (!link) throw inactive();
       const amount = randomInt(20, 51);
-      const user = (await client.query(`UPDATE users SET point_balance = point_balance + $2, updated_at = clock_timestamp()
+      const user = (await client.query(`UPDATE users SET point_balance = point_balance + $2,
+        updated_at = GREATEST(date_trunc('milliseconds', clock_timestamp()), updated_at + interval '1 millisecond')
         WHERE id = $1 RETURNING point_balance`, [auth.userId, amount])).rows[0];
       const transaction = (await client.query(`INSERT INTO point_transactions
         (user_id, type, amount, balance_after, description, event_key)
         VALUES ($1, 'DISCHARGE_REWARD', $2, $3, '배출 보상 포인트', $4) RETURNING id`,
       [auth.userId, amount, user.point_balance, eventKey])).rows[0];
-      await endLinks(client, [link]);
+      await endLinks(client, [link], 'RELEASED', 'DISCHARGE');
       return { reward: { amount, transactionId: transaction.id }, pointBalance: user.point_balance, linkId };
     });
     json(response, result);

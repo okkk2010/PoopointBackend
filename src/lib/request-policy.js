@@ -14,7 +14,7 @@ export function requestPolicy(config) {
       response.vary('Origin');
     }
     if (request.method === 'OPTIONS') {
-      response.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS');
+      response.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, PATCH, DELETE, OPTIONS');
       response.set('Access-Control-Allow-Headers', 'Content-Type, Idempotency-Key');
       return response.sendStatus(204);
     }
@@ -23,7 +23,7 @@ export function requestPolicy(config) {
       return next(new ApiError(403, 'ORIGIN_NOT_ALLOWED', '허용된 앱에서 다시 요청해주세요.'));
     }
     const routePath = request.path.toLowerCase().replace(/\/+$/, '');
-    if (request.method === 'POST' && /^\/api\/(auth\/(signup|login)|device-auth\/register)$/.test(routePath)) {
+    if (request.method === 'POST' && /^\/api\/(auth\/(signup|login)|device-auth\/register|admin\/auth\/login)$/.test(routePath)) {
       const key = `${request.ip}:${routePath}`;
       const now = Date.now();
       let bucket = buckets.get(key);
@@ -32,7 +32,7 @@ export function requestPolicy(config) {
         bucket = { count: 0, expiresAt: now + 60000 };
         buckets.set(key, bucket);
       }
-      if (++bucket.count > config.authRateLimit) {
+      if (++bucket.count > (routePath === '/api/admin/auth/login' ? config.adminAuthRateLimit : config.authRateLimit)) {
         response.set('Retry-After', String(Math.max(1, Math.ceil((bucket.expiresAt - now) / 1000))));
         return next(new ApiError(429, 'RATE_LIMITED', '잠시 후 다시 시도해주세요.'));
       }

@@ -1,4 +1,6 @@
 import { ApiError } from '../lib/http.js';
+import { randomUUID } from 'node:crypto';
+import { recordActivity } from './activity.js';
 
 function retryTransaction() {
   const error = new Error('The set of devices changed while acquiring locks.');
@@ -31,13 +33,29 @@ export async function lockLinkScope(client, { deviceIds = [], userIds = [] } = {
   return { deviceIds: ids, devices };
 }
 
-export async function endLinks(client, links, status = 'RELEASED') {
+export async function endLinks(client, links, status = 'RELEASED', reason = 'USER_RELEASE', correlationId = randomUUID()) {
   if (!links.length) return;
   const ids = links.map((link) => link.id);
-  await client.query(`UPDATE device_link_sessions SET status = $2, released_at = clock_timestamp()
-    WHERE id = ANY($1::uuid[]) AND status = 'LINKED'`, [ids, status]);
+  // Callers may provide only IDs. Derive timestamps and identifiers from locked DB rows,
+  // and prefer a connection's actual expiration to a later administrative cleanup time.
+  const ended = (await client.query(`WITH transition AS MATERIALIZED (SELECT clock_timestamp() AS at), endings AS (
+      SELECT l.id, GREATEST(l.linked_at, LEAST(l.link_expires_at, a.expires_at, transition.at)) AS ended_at,
+        LEAST(l.link_expires_at, a.expires_at) <= transition.at AS expired,
+        CASE WHEN a.expires_at <= l.link_expires_at THEN 'AUTH_EXPIRED' ELSE 'LINK_EXPIRED' END AS expiry_reason
+      FROM device_link_sessions l JOIN auth_sessions a ON a.id = l.auth_session_id CROSS JOIN transition
+      WHERE l.id = ANY($1::uuid[]) AND l.status = 'LINKED' FOR UPDATE OF l
+    ) UPDATE device_link_sessions l SET
+      status = CASE WHEN e.expired THEN 'EXPIRED' ELSE $2 END,
+      released_at = e.ended_at,
+      end_reason = CASE WHEN e.expired THEN e.expiry_reason ELSE $3 END
+    FROM endings e WHERE l.id = e.id AND l.status = 'LINKED'
+    RETURNING l.*, l.released_at::text AS activity_occurred_at`, [ids, status, reason])).rows;
   // Matching the old link ID prevents a delayed release from removing its successor.
   await client.query('DELETE FROM device_occupancies WHERE active_link_id = ANY($1::uuid[])', [ids]);
+  for (const link of ended) {
+    await recordActivity(client, { userId: link.user_id, eventType: 'DEVICE_RELEASE',
+      resultCode: link.end_reason, occurredAt: link.activity_occurred_at, deviceId: link.device_id, linkId: link.id, correlationId });
+  }
 }
 
 export async function reconcileLinks(client, deviceIds) {
@@ -49,20 +67,27 @@ export async function reconcileLinks(client, deviceIds) {
   const links = (await client.query(`SELECT l.*,
       (l.link_expires_at > clock_timestamp() AND a.expires_at > clock_timestamp()
        AND a.revoked_at IS NULL AND d.status = 'ACTIVE'
-       AND o.active_link_id = l.id) AS valid
+       AND u.status = 'ACTIVE' AND o.active_link_id = l.id) AS valid,
+      CASE WHEN u.status <> 'ACTIVE' THEN 'MEMBER_WITHDRAWN'
+        WHEN d.status <> 'ACTIVE' THEN 'DEVICE_DISABLED'
+        WHEN a.revoked_at IS NOT NULL THEN 'AUTH_EXPIRED'
+        ELSE 'LINK_EXPIRED' END AS cleanup_reason
     FROM device_link_sessions l JOIN auth_sessions a ON a.id = l.auth_session_id
     JOIN devices d ON d.id = l.device_id
+    JOIN users u ON u.id = l.user_id
     LEFT JOIN device_occupancies o ON o.device_id = l.device_id
     WHERE l.device_id = ANY($1::uuid[]) AND l.status = 'LINKED'
     ORDER BY l.id FOR UPDATE OF l`, [deviceIds])).rows;
   if (links.length) await client.query(`SELECT device_id FROM device_occupancies
     WHERE device_id = ANY($1::uuid[]) ORDER BY device_id FOR UPDATE`, [deviceIds]);
-  await endLinks(client, links.filter((link) => !link.valid), 'EXPIRED');
+  for (const link of links.filter((row) => !row.valid)) {
+    await endLinks(client, [link], 'EXPIRED', link.cleanup_reason);
+  }
   return links.filter((link) => link.valid);
 }
 
 /** Called inside the caller's retryable transaction; only this auth session ends. */
-export async function revokeAuthSession(client, sessionId) {
+export async function revokeAuthSession(client, sessionId, reason = 'LOGOUT') {
   const session = (await client.query('SELECT user_id FROM auth_sessions WHERE id = $1', [sessionId])).rows[0];
   if (!session) return;
   await lockLinkScope(client, { userIds: [session.user_id] });
@@ -71,13 +96,14 @@ export async function revokeAuthSession(client, sessionId) {
     WHERE id = $1`, [sessionId]);
   const links = (await client.query(`SELECT id FROM device_link_sessions
     WHERE auth_session_id = $1 AND status = 'LINKED' ORDER BY id FOR UPDATE`, [sessionId])).rows;
-  await endLinks(client, links);
+  await endLinks(client, links, 'RELEASED', reason);
 }
 
 export async function requireCurrentAuth(client, auth) {
-  const session = (await client.query(`SELECT id FROM auth_sessions
-    WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > clock_timestamp()
-    FOR UPDATE`, [auth.id, auth.userId])).rows[0];
+  const session = (await client.query(`SELECT a.id FROM auth_sessions a JOIN users u ON u.id = a.user_id
+    WHERE a.id = $1 AND a.user_id = $2 AND a.revoked_at IS NULL AND a.expires_at > clock_timestamp()
+      AND u.status = 'ACTIVE'
+    FOR UPDATE OF a`, [auth.id, auth.userId])).rows[0];
   if (!session) throw new ApiError(401, 'UNAUTHENTICATED', '로그인이 필요해요.');
 }
 

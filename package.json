@@ -13,6 +13,7 @@
     "dev": "node --env-file-if-exists=.env --watch src/server.js",
     "migrate": "node --env-file-if-exists=.env src/migrate.js",
     "device": "node --env-file-if-exists=.env src/device-cli.js",
+    "admin": "node --env-file-if-exists=.env src/admin-cli.js",
     "test": "node --test test/*.test.js"
   },
   "dependencies": {

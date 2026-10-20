@@ -6,6 +6,7 @@ import { createAuthRouter } from './routes/auth.js';
 import { createPointsRouter } from './routes/points.js';
 import { createDevicesRouter } from './routes/devices.js';
 import { createCommerceRouter } from './routes/commerce.js';
+import { createAdminRouter } from './routes/admin.js';
 
 export function createApp({ pool, config: overrides = {} }) {
   const config = { ...createApiConfig(), ...overrides };
@@ -42,6 +43,7 @@ export function createApp({ pool, config: overrides = {} }) {
   });
 
   app.use('/api/auth', createAuthRouter({ pool, config }));
+  app.use('/api/admin', createAdminRouter({ pool, config }));
   app.use('/api', createPointsRouter({ pool, config }));
   app.use('/api', createDevicesRouter({ pool, config }));
   app.use('/api', createCommerceRouter({ pool, config }));

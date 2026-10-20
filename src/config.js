@@ -30,7 +30,7 @@ export function createApiConfig(environment = process.env) {
   }
   const allowedOrigins = [...new Set([
     publicAppOrigin,
-    ...(environment.ALLOWED_ORIGINS || 'http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:4173,http://localhost:4173,http://127.0.0.1:5174,http://localhost:5174,http://127.0.0.1:4174,http://localhost:4174,http://127.0.0.1:3000,http://localhost:3000').split(',').map((value) => value.trim()).filter(Boolean),
+    ...(environment.ALLOWED_ORIGINS || 'http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:4173,http://localhost:4173,http://127.0.0.1:5174,http://localhost:5174,http://127.0.0.1:4174,http://localhost:4174,http://127.0.0.1:5175,http://localhost:5175,http://127.0.0.1:4175,http://localhost:4175,http://127.0.0.1:3000,http://localhost:3000').split(',').map((value) => value.trim()).filter(Boolean),
   ])];
   for (const value of allowedOrigins) {
     const message = 'ALLOWED_ORIGINS must contain comma-separated HTTP(S) origins without paths or trailing slashes.';
@@ -47,12 +47,14 @@ export function createApiConfig(environment = process.env) {
   }
   return {
     publicAppOrigin, allowedOrigins, cookieSecure,
-    userCookieName: 'poopoint_session', deviceCookieName: 'poopoint_device',
+    userCookieName: 'poopoint_session', deviceCookieName: 'poopoint_device', adminCookieName: 'poopoint_admin',
+    adminSessionMs: integer(environment.ADMIN_SESSION_HOURS, 8, 'ADMIN_SESSION_HOURS', 168) * 3600000,
     userSessionMs: integer(environment.USER_SESSION_DAYS, 7, 'USER_SESSION_DAYS', 365) * 86400000,
     deviceSessionMs: integer(environment.DEVICE_SESSION_DAYS, 90, 'DEVICE_SESSION_DAYS', 3650) * 86400000,
     linkMs: integer(environment.DEVICE_LINK_MINUTES, 10, 'DEVICE_LINK_MINUTES', 1440) * 60000,
     enrollmentMs: integer(environment.DEVICE_ENROLLMENT_MINUTES, 10, 'DEVICE_ENROLLMENT_MINUTES', 1440) * 60000,
     authRateLimit: integer(environment.AUTH_RATE_LIMIT_PER_MINUTE, 60, 'AUTH_RATE_LIMIT_PER_MINUTE', 10000),
+    adminAuthRateLimit: integer(environment.ADMIN_AUTH_RATE_LIMIT_PER_MINUTE, 10, 'ADMIN_AUTH_RATE_LIMIT_PER_MINUTE', 1000),
   };
 }
 

@@ -9,7 +9,8 @@ import {
   readCookie,
   setSessionCookie,
 } from '../lib/security.js';
-import { revokeAuthSession } from '../services/links.js';
+import { lockLinkScope, revokeAuthSession } from '../services/links.js';
+import { recordActivity, recordFailedActivity } from '../services/activity.js';
 
 function nicknameInput(body) {
   if (typeof body?.nickname !== 'string') {
@@ -27,11 +28,11 @@ function authData(user) {
   return { user: { id: user.id, nickname: user.nickname }, pointBalance: user.point_balance };
 }
 
-async function revokePresentedSession(client, request, config) {
+async function revokePresentedSession(client, request, config, reason = 'LOGOUT') {
   const token = readCookie(request, config.userCookieName);
   if (!token) return;
   const { rows } = await client.query('SELECT id FROM auth_sessions WHERE token_hash = $1', [hashToken(token)]);
-  if (rows[0]) await revokeAuthSession(client, rows[0].id);
+  if (rows[0]) await revokeAuthSession(client, rows[0].id, reason);
 }
 
 export function createAuthRouter({ pool, config }) {
@@ -39,16 +40,16 @@ export function createAuthRouter({ pool, config }) {
   const cookieOptions = { path: '/', secure: config.cookieSecure };
 
   router.post('/signup', asyncHandler(async (request, response) => {
-    const { nickname, key } = nicknameInput(request.body);
     const token = newToken();
     let result;
     try {
+      const { nickname, key } = nicknameInput(request.body);
       result = await retryableTransaction(pool, async (client) => {
         // Session revocation locks devices before users, matching QR claims.
-        await revokePresentedSession(client, request, config);
+        await revokePresentedSession(client, request, config, 'SESSION_REPLACED');
         const user = (await client.query(`
-          INSERT INTO users (nickname, nickname_key, point_balance)
-          VALUES ($1, $2, 5000) RETURNING id, nickname, point_balance
+          INSERT INTO users (nickname, nickname_key, point_balance, last_login_at)
+          VALUES ($1, $2, 5000, clock_timestamp()) RETURNING id, nickname, point_balance, last_login_at::text AS activity_occurred_at
         `, [nickname, key])).rows[0];
         const transaction = (await client.query(`
           INSERT INTO point_transactions (user_id, type, amount, balance_after, description, event_key)
@@ -58,12 +59,14 @@ export function createAuthRouter({ pool, config }) {
           INSERT INTO auth_sessions (user_id, token_hash, expires_at)
           VALUES ($1, $2, $3)
         `, [user.id, hashToken(token), new Date(Date.now() + config.userSessionMs)]);
+        await recordActivity(client, { userId: user.id, eventType: 'SIGNUP', occurredAt: user.activity_occurred_at });
         return { ...authData(user), signupBonus: { amount: 5000, transactionId: transaction.id } };
       });
     } catch (error) {
       if (error.code === '23505' && error.constraint === 'users_nickname_key_key') {
-        throw new ApiError(409, 'NICKNAME_TAKEN', '이미 사용 중인 닉네임이에요. 로그인해주세요.');
+        error = new ApiError(409, 'NICKNAME_TAKEN', '이미 사용 중인 닉네임이에요. 로그인해주세요.');
       }
+      await recordFailedActivity(pool, { eventType: 'SIGNUP' }, error);
       throw error;
     }
     setSessionCookie(response, config.userCookieName, token, { ...cookieOptions, maxAgeMs: config.userSessionMs });
@@ -71,19 +74,37 @@ export function createAuthRouter({ pool, config }) {
   }));
 
   router.post('/login', asyncHandler(async (request, response) => {
-    const { key } = nicknameInput(request.body);
     const token = newToken();
-    const result = await retryableTransaction(pool, async (client) => {
-      await revokePresentedSession(client, request, config);
-      const user = (await client.query(`
-        SELECT id, nickname, point_balance FROM users WHERE nickname_key = $1 FOR UPDATE
-      `, [key])).rows[0];
-      if (!user) throw new ApiError(404, 'USER_NOT_FOUND', '아직 가입하지 않은 닉네임이에요. 먼저 가입해주세요.');
-      await client.query(`
-        INSERT INTO auth_sessions (user_id, token_hash, expires_at) VALUES ($1, $2, $3)
-      `, [user.id, hashToken(token), new Date(Date.now() + config.userSessionMs)]);
-      return authData(user);
-    });
+    let identifiedUserId = null;
+    let result;
+    try {
+      const { key } = nicknameInput(request.body);
+      result = await retryableTransaction(pool, async (client) => {
+        identifiedUserId = null;
+        const target = (await client.query('SELECT id FROM users WHERE nickname_key = $1', [key])).rows[0];
+        identifiedUserId = target?.id ?? null;
+        if (!target) throw new ApiError(404, 'USER_NOT_FOUND', '아직 가입하지 않은 닉네임이에요. 먼저 가입해주세요.');
+        const presentedToken = readCookie(request, config.userCookieName);
+        const presented = presentedToken ? (await client.query('SELECT user_id FROM auth_sessions WHERE token_hash = $1', [hashToken(presentedToken)])).rows[0] : null;
+        await lockLinkScope(client, { userIds: [target.id, ...(presented ? [presented.user_id] : [])] });
+        // An administrator may rename or withdraw the member while this login waits for locks.
+        const user = (await client.query(`SELECT id, nickname, point_balance, status
+          FROM users WHERE id = $1 AND nickname_key = $2 FOR UPDATE`, [target.id, key])).rows[0];
+        if (!user) throw new ApiError(404, 'USER_NOT_FOUND', '아직 가입하지 않은 닉네임이에요. 먼저 가입해주세요.');
+        if (user.status !== 'ACTIVE') throw new ApiError(403, 'MEMBER_WITHDRAWN', '탈퇴한 회원이에요.');
+        await revokePresentedSession(client, request, config, 'SESSION_REPLACED');
+        await client.query(`INSERT INTO auth_sessions (user_id, token_hash, expires_at) VALUES ($1, $2, $3)`,
+          [user.id, hashToken(token), new Date(Date.now() + config.userSessionMs)]);
+        const activity = (await client.query(`UPDATE users SET last_login_at = clock_timestamp(),
+          updated_at = GREATEST(date_trunc('milliseconds', clock_timestamp()), updated_at + interval '1 millisecond')
+          WHERE id = $1 RETURNING last_login_at::text AS activity_occurred_at`, [user.id])).rows[0];
+        await recordActivity(client, { userId: user.id, eventType: 'LOGIN', occurredAt: activity.activity_occurred_at });
+        return authData(user);
+      });
+    } catch (error) {
+      await recordFailedActivity(pool, { userId: identifiedUserId, eventType: 'LOGIN' }, error);
+      throw error;
+    }
     setSessionCookie(response, config.userCookieName, token, { ...cookieOptions, maxAgeMs: config.userSessionMs });
     json(response, result);
   }));

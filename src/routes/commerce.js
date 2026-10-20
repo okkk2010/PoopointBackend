@@ -23,8 +23,9 @@ const redemptionDto = (row) => ({ id: row.id, productId: row.product_id,
   createdAt: iso(row.created_at) });
 
 async function requireCurrentSession(client, auth) {
-  const result = await client.query(`SELECT id FROM auth_sessions WHERE id=$1 AND user_id=$2
-    AND revoked_at IS NULL AND expires_at > clock_timestamp()`, [auth.id, auth.userId]);
+  const result = await client.query(`SELECT a.id FROM auth_sessions a JOIN users u ON u.id=a.user_id
+    WHERE a.id=$1 AND a.user_id=$2 AND a.revoked_at IS NULL AND a.expires_at > clock_timestamp()
+    AND u.status = 'ACTIVE'`, [auth.id, auth.userId]);
   if (!result.rowCount) throw new ApiError(401, 'UNAUTHENTICATED', '로그인 후 이용해주세요.');
 }
 
@@ -89,7 +90,8 @@ export function createCommerceRouter({ pool, config }) {
       if (!user || user.point_balance < product.price_points) throw new ApiError(409, 'INSUFFICIENT_POINTS', '포인트가 부족해요.');
       await client.query(`INSERT INTO idempotency_records(user_id,operation,key,request_hash,state,expires_at)
         VALUES($1,'redemption',$2,$3,'PROCESSING',now()+interval '24 hours')`, [request.auth.userId, key, requestHash]);
-      const updated = (await client.query(`UPDATE users SET point_balance=point_balance-$2,updated_at=now()
+      const updated = (await client.query(`UPDATE users SET point_balance=point_balance-$2,
+        updated_at=GREATEST(date_trunc('milliseconds', clock_timestamp()), updated_at + interval '1 millisecond')
         WHERE id=$1 AND point_balance >= $2 RETURNING point_balance`, [request.auth.userId, product.price_points])).rows[0];
       if (!updated) throw new ApiError(409, 'INSUFFICIENT_POINTS', '포인트가 부족해요.');
       const redemptionId = randomUUID();
