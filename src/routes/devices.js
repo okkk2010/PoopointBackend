@@ -7,6 +7,7 @@ import { hashToken, newToken, readCookie, setSessionCookie, uuid } from '../lib/
 import { parsePage, pageRows } from '../lib/pagination.js';
 import { lockLinkScope, reconcileLinks, requireCurrentAuth, endLinks, userLinkDto } from '../services/links.js';
 import { recordActivity, recordFailedActivity } from '../services/activity.js';
+import { ensureService, performServiceAction, serviceDto } from '../services/device-services.js';
 
 export function validateLocation(value) {
   if (value === undefined || value === null) {
@@ -34,6 +35,7 @@ export function deviceDto(device, { publicView = false } = {}) {
     stationId: device.station_id,
     name: device.name,
     status: device.status,
+    supportsBagPurchase: device.supports_bag_purchase,
     location: device.latitude === null ? null : {
       latitude: device.latitude,
       longitude: device.longitude,
@@ -141,9 +143,11 @@ export function createDevicesRouter({ pool, config }) {
       const link = links.find((row) => row.device_id === device.id);
       if (!link) return { device: deviceDto(device), link: null };
       const user = (await client.query('SELECT id, nickname, point_balance FROM users WHERE id = $1', [link.user_id])).rows[0];
+      const service = await ensureService(client, link, config);
       return { device: deviceDto(device), link: {
         id: link.id, status: 'LINKED', linkedAt: link.linked_at, expiresAt: link.link_expires_at,
         user: { id: user.id, nickname: user.nickname }, pointBalance: user.point_balance,
+        service: await serviceDto(client, service, device),
       } };
     });
     json(response, result);
@@ -204,7 +208,9 @@ export function createDevicesRouter({ pool, config }) {
             occurredAt: link.activity_occurred_at, deviceId: device.id, linkId: link.id });
         }
         const user = (await client.query('SELECT id, nickname, point_balance FROM users WHERE id = $1', [auth.userId])).rows[0];
-        return { link: await userLinkDto(client, link), user: { id: user.id, nickname: user.nickname }, pointBalance: user.point_balance };
+        const service = await ensureService(client, link, config);
+        return { link: await userLinkDto(client, link), service: await serviceDto(client, service, device),
+          user: { id: user.id, nickname: user.nickname }, pointBalance: user.point_balance };
       });
     } catch (error) {
       await recordFailedActivity(pool, { userId: auth?.userId, deviceId: identifiedDeviceId, eventType: 'DEVICE_CLAIM' }, error);
@@ -215,13 +221,62 @@ export function createDevicesRouter({ pool, config }) {
 
   router.get('/device-links/current', asyncHandler(async (request, response) => {
     const auth = await authenticateUser(pool, request, { config });
-    const link = await retryableTransaction(pool, async (client) => {
+    const result = await retryableTransaction(pool, async (client) => {
       const scope = await lockLinkScope(client, { userIds: [auth.userId] });
       await requireCurrentAuth(client, auth);
       const active = await reconcileLinks(client, scope.deviceIds);
-      return userLinkDto(client, active.find((row) => row.auth_session_id === auth.id));
+      const link = active.find((row) => row.auth_session_id === auth.id);
+      if (!link) return { link: null, service: null };
+      const device = scope.devices.find((row) => row.id === link.device_id);
+      const service = await ensureService(client, link, config);
+      return { link: await userLinkDto(client, link), service: await serviceDto(client, service, device) };
     });
-    json(response, { link });
+    json(response, result);
+  }));
+
+  router.post('/device-links/current/service-action', asyncHandler(async (request, response) => {
+    const auth = await authenticateUser(pool, request, { config });
+    if (!uuid(request.body?.linkId)) throw new ApiError(400, 'INVALID_INPUT', '연결 ID를 확인해 주세요.');
+    const linkId = request.body.linkId.toLowerCase();
+    const result = await retryableTransaction(pool, async (client) => {
+      const target = (await client.query(`SELECT device_id, user_id, auth_session_id FROM device_link_sessions
+        WHERE id = $1`, [linkId])).rows[0];
+      if (!target || target.user_id !== auth.userId || target.auth_session_id !== auth.id) {
+        throw new ApiError(409, 'DEVICE_LINK_NOT_ACTIVE', '유효한 디바이스 연결을 다시 확인해 주세요.');
+      }
+      const scope = await lockLinkScope(client, { deviceIds: [target.device_id], userIds: [auth.userId] });
+      await requireCurrentAuth(client, auth);
+      const active = await reconcileLinks(client, scope.deviceIds);
+      const link = active.find((row) => row.id === linkId && row.auth_session_id === auth.id);
+      if (!link) throw new ApiError(409, 'DEVICE_LINK_NOT_ACTIVE', '유효한 디바이스 연결을 다시 확인해 주세요.');
+      const device = scope.devices.find((row) => row.id === link.device_id);
+      const service = await performServiceAction(client, {
+        link, device, action: request.body?.action, expectedVersion: request.body?.expectedVersion, config,
+      });
+      return { link: service.state === 'RELEASING' ? null : await userLinkDto(client, link),
+        service: await serviceDto(client, service, device) };
+    });
+    json(response, result);
+  }));
+
+  router.post('/device/service-action', asyncHandler(async (request, response) => {
+    const credential = await authenticateDevice(pool, request, config);
+    const result = await retryableTransaction(pool, async (client) => {
+      const scope = await lockLinkScope(client, { deviceIds: [credential.id] });
+      const device = scope.devices.find((row) => row.id === credential.id);
+      const validCredential = (await client.query(`SELECT id FROM device_credentials
+        WHERE id = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp() FOR UPDATE`, [credential.credential_id])).rows[0];
+      if (!validCredential) throw new ApiError(401, 'DEVICE_UNAUTHENTICATED', '기기 인증이 만료되었어요.');
+      if (device.status !== 'ACTIVE') throw new ApiError(403, 'DEVICE_DISABLED', '사용 중지된 기기예요.');
+      const active = await reconcileLinks(client, scope.deviceIds);
+      const link = active.find((row) => row.device_id === device.id);
+      if (!link) throw new ApiError(409, 'DEVICE_LINK_NOT_ACTIVE', '현재 연결된 사용자가 없어요.');
+      const service = await performServiceAction(client, {
+        link, device, action: request.body?.action, expectedVersion: request.body?.expectedVersion, config,
+      });
+      return { service: await serviceDto(client, service, device) };
+    });
+    json(response, result);
   }));
 
   router.post('/device-links/current/discharge', asyncHandler(async (request, response) => {
@@ -238,6 +293,10 @@ export function createDevicesRouter({ pool, config }) {
       const scope = await lockLinkScope(client, { deviceIds: [target.device_id], userIds: [auth.userId] });
       await requireCurrentAuth(client, auth);
       const eventKey = `device-discharge:${linkId}`;
+      const serviceOperation = (await client.query(`SELECT 1 FROM device_service_operations o
+        JOIN device_service_sessions s ON s.id = o.service_session_id
+        WHERE s.link_id = $1 LIMIT 1`, [linkId])).rowCount;
+      if (serviceOperation) throw new ApiError(409, 'SERVICE_ACTION_NOT_ALLOWED', '진행 중인 서비스 화면에서 배출을 완료해 주세요.');
       const existing = (await client.query(`SELECT id, amount FROM point_transactions
         WHERE event_key = $1 AND user_id = $2 AND type = 'DISCHARGE_REWARD'`, [eventKey, auth.userId])).rows[0];
       if (existing) {

@@ -52,6 +52,8 @@ export function createApiConfig(environment = process.env) {
     userSessionMs: integer(environment.USER_SESSION_DAYS, 7, 'USER_SESSION_DAYS', 365) * 86400000,
     deviceSessionMs: integer(environment.DEVICE_SESSION_DAYS, 90, 'DEVICE_SESSION_DAYS', 3650) * 86400000,
     linkMs: integer(environment.DEVICE_LINK_MINUTES, 10, 'DEVICE_LINK_MINUTES', 1440) * 60000,
+    serviceStepMs: integer(environment.DEVICE_SERVICE_STEP_SECONDS, 5, 'DEVICE_SERVICE_STEP_SECONDS', 60) * 1000,
+    demoDischargeWeightGrams: integer(environment.DEMO_DISCHARGE_WEIGHT_GRAMS, 350, 'DEMO_DISCHARGE_WEIGHT_GRAMS', 100000),
     enrollmentMs: integer(environment.DEVICE_ENROLLMENT_MINUTES, 10, 'DEVICE_ENROLLMENT_MINUTES', 1440) * 60000,
     authRateLimit: integer(environment.AUTH_RATE_LIMIT_PER_MINUTE, 60, 'AUTH_RATE_LIMIT_PER_MINUTE', 10000),
     adminAuthRateLimit: integer(environment.ADMIN_AUTH_RATE_LIMIT_PER_MINUTE, 10, 'ADMIN_AUTH_RATE_LIMIT_PER_MINUTE', 1000),

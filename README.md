@@ -200,6 +200,7 @@ try {
 | 공개 지도 | `/api/devices`, `/api/devices/:id` |
 | 디바이스 등록·상태 | `/api/device-auth/register`, `/api/device-auth/me`, `/api/device/connection` |
 | 사용자 QR 연결 | `/api/device-links/claim`, `/api/device-links/current` |
+| 디바이스·모바일 서비스 상태 | `/api/device/connection`, `/api/device/service-action`, `/api/device-links/current/service-action` |
 | 연결 기기 배출·보상 | `POST /api/device-links/current/discharge` (`{ linkId }`) |
 | 상품·교환·쿠폰 | `/api/shop/products`, `/api/redemptions`, `/api/redemptions/:id`, `/api/coupons`, `/api/coupons/:id` |
 | 관리자 인증·요약 | `/api/admin/auth/login`, `/me`, `/logout` (`/api/admin/auth` 기준), `/api/admin/summary` |
@@ -246,6 +247,7 @@ docker compose cp db:/tmp/poopoint.dump ./backups/poopoint.dump
 
 ## 문서
 
+- [디바이스·모바일 서비스 흐름 명세](../PoopointFront/docs/device-mobile-service-flow-spec.md)
 - [백엔드 저장 모델·처리 규칙·API](docs/backend-storage-requirements.md)
 - [스마트폰 디바이스 PWA·등록·고정 QR 명세](docs/device-pwa-spec.md)
 - [관리자 페이지·디바이스/QR·회원 관리 명세](docs/admin-page-spec.md)

@@ -264,6 +264,81 @@ test('public device pagination retains PostgreSQL timestamp precision without sk
   assert.equal((await request('/devices?limit=51')).status, 400);
 });
 
+test('device and mobile share a repeatable discharge and bag-purchase service flow', integrationTestOptions, async (t) => {
+  const { pool, device, auth, claim, request } = await setup(t);
+  const target = await device('Service flow device');
+  const user = await auth();
+  const claimed = await claim(target, user);
+  const link = claimed.data.link;
+  assert.equal(claimed.data.service.state, 'CONNECTED_INTRO');
+  assert.deepEqual(claimed.data.service.availableServices, ['DISCHARGE', 'BAG_PURCHASE']);
+
+  const expireStep = () => pool.query(`UPDATE device_service_sessions
+    SET next_transition_at = clock_timestamp() - interval '1 millisecond' WHERE link_id = $1`, [link.id]);
+  const mobile = async () => (await request('/device-links/current', { cookie: user.cookie })).data;
+  const machine = async () => (await request('/device/connection', { cookie: target.cookie })).data;
+  const mobileAction = (service, action) => request('/device-links/current/service-action', {
+    method: 'POST', cookie: user.cookie, body: { linkId: link.id, action, expectedVersion: service.version },
+  });
+  const deviceAction = (service, action) => request('/device/service-action', {
+    method: 'POST', cookie: target.cookie, body: { action, expectedVersion: service.version },
+  });
+
+  await expireStep();
+  let current = await mobile();
+  assert.equal(current.service.state, 'SERVICE_SELECT');
+  const selections = await Promise.all([
+    mobileAction(current.service, 'SELECT_DISCHARGE'), deviceAction(current.service, 'SELECT_BAG_PURCHASE'),
+  ]);
+  assert.deepEqual(selections.map((item) => item.status).sort(), [200, 409]);
+  current = await mobile();
+  assert.ok(['DISCHARGE_LOAD', 'PURCHASE_READY'].includes(current.service.state));
+
+  if (current.service.state === 'PURCHASE_READY') {
+    await deviceAction(current.service, 'START_PAYMENT');
+    await expireStep(); await machine();
+    await expireStep(); current = await mobile();
+    assert.equal(current.service.state, 'CONTINUE_PROMPT');
+    current = (await mobileAction(current.service, 'CONTINUE')).data;
+  }
+  if (current.service.state === 'SERVICE_SELECT') current = (await mobileAction(current.service, 'SELECT_DISCHARGE')).data;
+  assert.equal(current.service.state, 'DISCHARGE_LOAD');
+  await expireStep();
+  assert.equal((await machine()).link.service.state, 'DISCHARGE_WEIGHING');
+  await expireStep();
+  current = await mobile();
+  assert.equal(current.service.state, 'DISCHARGE_RESULT');
+  assert.equal(current.service.result.weightGrams, 350);
+  assert.ok(current.service.result.awardedPoints >= 20 && current.service.result.awardedPoints <= 50);
+  assert.equal(current.service.result.pointBalance, 5000 + current.service.result.awardedPoints);
+  assert.equal((await pool.query("SELECT count(*)::int AS count FROM point_transactions WHERE type = 'DISCHARGE_REWARD'")).rows[0].count, 1);
+  assert.equal((await mobile()).link.id, link.id);
+  const legacy = await request('/device-links/current/discharge', { method: 'POST', cookie: user.cookie, body: { linkId: link.id } });
+  assert.equal(legacy.error.code, 'SERVICE_ACTION_NOT_ALLOWED');
+  assert.equal((await pool.query("SELECT count(*)::int AS count FROM point_transactions WHERE type = 'DISCHARGE_REWARD'")).rows[0].count, 1);
+
+  await expireStep(); current = await mobile();
+  assert.equal(current.service.state, 'CONTINUE_PROMPT');
+  current = (await mobileAction(current.service, 'CONTINUE')).data;
+  current = (await mobileAction(current.service, 'SELECT_BAG_PURCHASE')).data;
+  assert.equal(current.service.state, 'PURCHASE_READY');
+  current = (await deviceAction(current.service, 'START_PAYMENT')).data;
+  assert.equal(current.service.state, 'PURCHASE_PROCESSING');
+  await expireStep();
+  current = await mobile();
+  assert.equal(current.service.state, 'PURCHASE_RESULT');
+  assert.deepEqual(current.service.result, { type: 'BAG_PURCHASE', quantity: 1, amountWon: 1000, paymentMode: 'DEMO' });
+  assert.equal((await request('/points', { cookie: user.cookie })).data.balance, 5000 +
+    (await pool.query("SELECT amount FROM point_transactions WHERE type = 'DISCHARGE_REWARD'")).rows[0].amount);
+  await expireStep(); current = await mobile();
+  assert.equal(current.service.state, 'CONTINUE_PROMPT');
+  const finished = await mobileAction(current.service, 'FINISH');
+  assert.equal(finished.data.link, null);
+  assert.equal(finished.data.service.state, 'RELEASING');
+  assert.equal((await mobile()).link, null);
+  assert.equal((await machine()).link, null);
+});
+
 test('discharge persists a reward between 20 and 50 points and releases the connection atomically', integrationTestOptions, async (t) => {
   const { pool, device, auth, claim, request } = await setup(t);
   const target = await device();
