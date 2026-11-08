@@ -1,7 +1,9 @@
 import express from 'express';
+import { randomUUID } from 'node:crypto';
 import { createApiConfig } from './config.js';
 import { ApiError } from './lib/http.js';
 import { requestPolicy } from './lib/request-policy.js';
+import { runtimeErrorDetails } from './lib/runtime-error.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createPointsRouter } from './routes/points.js';
 import { createDevicesRouter } from './routes/devices.js';
@@ -13,6 +15,8 @@ export function createApp({ pool, config: overrides = {} }) {
   const app = express();
   app.disable('x-powered-by');
   app.use((request, response, next) => {
+    request.requestId = randomUUID();
+    response.set('X-Request-Id', request.requestId);
     response.set('Cache-Control', 'no-store');
     response.set('Referrer-Policy', 'no-referrer');
     response.set('X-Content-Type-Options', 'nosniff');
@@ -63,11 +67,22 @@ export function createApp({ pool, config: overrides = {} }) {
       return response.status(error.status).json({ error: { code: error.code, message: error.message,
         ...(error.fieldErrors ? { fieldErrors: error.fieldErrors } : {}) } });
     }
-    response.status(invalidJson || invalidSqlInput ? 400 : tooLarge ? 413 : 500).json({
+    const status = invalidJson || invalidSqlInput ? 400 : tooLarge ? 413 : 500;
+    if (status === 500) {
+      const route = request.route?.path ? `${request.baseUrl}${request.route.path}` : 'UNMATCHED';
+      console.error('API_REQUEST_FAILED', {
+        requestId: request.requestId,
+        method: request.method,
+        route,
+        ...runtimeErrorDetails(error),
+      });
+    }
+    response.status(status).json({
       error: {
         code: invalidJson ? 'INVALID_JSON' : invalidSqlInput ? 'INVALID_REQUEST' : tooLarge ? 'PAYLOAD_TOO_LARGE' : 'INTERNAL_ERROR',
         message: invalidJson ? 'JSON 요청 형식을 확인해주세요.'
           : invalidSqlInput ? '요청한 값을 확인해주세요.' : tooLarge ? '요청 크기가 너무 커요.' : '요청을 처리하지 못했어요.',
+        ...(status === 500 ? { requestId: request.requestId } : {}),
       },
     });
   });

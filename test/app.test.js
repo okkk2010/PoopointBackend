@@ -101,3 +101,38 @@ test('unknown API routes and malformed JSON use the shared error envelope', asyn
   assert.equal(invalidBody.data, undefined);
   assert.equal(invalidBody.error.stack, undefined);
 });
+
+test('internal API failures expose a request ID and log only safe diagnostics', async (t) => {
+  const secret = 'postgres://private-user:private-password@private-host/poopoint';
+  const databaseError = Object.assign(new Error(secret), {
+    code: '23514',
+    constraint: 'device_service_operations_status_check',
+    table: 'device_service_operations',
+    detail: secret,
+  });
+  const logs = [];
+  const original = console.error;
+  console.error = (...values) => logs.push(values);
+  t.after(() => { console.error = original; });
+  const url = await startApp(t, { async query() { throw databaseError; } });
+
+  const response = await fetch(`${url}/api/devices`);
+  const body = await response.json();
+
+  assert.equal(response.status, 500);
+  assert.equal(body.error.code, 'INTERNAL_ERROR');
+  assert.match(body.error.requestId, /^[0-9a-f-]{36}$/);
+  assert.equal(response.headers.get('x-request-id'), body.error.requestId);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0][0], 'API_REQUEST_FAILED');
+  assert.deepEqual(logs[0][1], {
+    requestId: body.error.requestId,
+    method: 'GET',
+    route: '/devices',
+    code: '23514',
+    constraint: 'device_service_operations_status_check',
+    table: 'device_service_operations',
+  });
+  assert.ok(!JSON.stringify(logs).includes(secret));
+  assert.ok(!JSON.stringify(body).includes(secret));
+});

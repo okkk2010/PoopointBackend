@@ -1,5 +1,6 @@
 import { randomInt } from 'node:crypto';
 import { ApiError } from '../lib/http.js';
+import { tagRuntimeError } from '../lib/runtime-error.js';
 import { endLinks } from './links.js';
 
 const ACTIONS = new Set(['SELECT_DISCHARGE', 'SELECT_BAG_PURCHASE', 'START_PAYMENT', 'CONTINUE', 'FINISH']);
@@ -71,17 +72,21 @@ async function completeDischarge(client, service, config, transitionAt) {
   });
 }
 
-async function completePurchase(client, service, transitionAt) {
-  const operation = await latestOperation(client, service.id);
-  if (!operation || operation.type !== 'BAG_PURCHASE') throw new ApiError(409, 'SERVICE_STATE_INVALID', '봉투 구매 상태를 확인해 주세요.');
-  if (operation.status !== 'COMPLETED') {
-    await client.query(`UPDATE device_service_operations SET status = 'COMPLETED', completed_at = $2
-      WHERE id = $1`, [operation.id, transitionAt]);
+async function completePurchase(client, service, config, transitionAt) {
+  try {
+    const operation = await latestOperation(client, service.id);
+    if (!operation || operation.type !== 'BAG_PURCHASE') throw new ApiError(409, 'SERVICE_STATE_INVALID', '봉투 구매 상태를 확인해 주세요.');
+    if (operation.status !== 'COMPLETED') {
+      await client.query(`UPDATE device_service_operations SET status = 'COMPLETED', completed_at = $2
+        WHERE id = $1`, [operation.id, transitionAt]);
+    }
+    return updateState(client, service, {
+      state: 'PURCHASE_RESULT', startedAt: transitionAt,
+      nextTransitionAt: nextAt(transitionAt, config.serviceStepMs), completed: true,
+    });
+  } catch (error) {
+    throw tagRuntimeError(error, 'DEVICE_SERVICE_COMPLETE_PURCHASE');
   }
-  return updateState(client, service, {
-    state: 'PURCHASE_RESULT', startedAt: transitionAt,
-    nextTransitionAt: nextAt(transitionAt, config.serviceStepMs), completed: true,
-  });
 }
 
 export async function advanceService(client, service, config) {
@@ -102,7 +107,7 @@ export async function advanceService(client, service, config) {
     } else if (current.state === 'DISCHARGE_RESULT' || current.state === 'PURCHASE_RESULT') {
       current = await updateState(client, current, { state: 'CONTINUE_PROMPT', startedAt: transitionAt });
     } else if (current.state === 'PURCHASE_PROCESSING') {
-      current = await completePurchase(client, current, transitionAt);
+      current = await completePurchase(client, current, config, transitionAt);
     } else break;
   }
   return current;
