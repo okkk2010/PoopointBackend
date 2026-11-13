@@ -20,7 +20,7 @@ test('schema migration is repeatable and retains records across new connections'
     VALUES ('지속계정', '지속계정', 5000) RETURNING id
   `)).rows[0];
   assert.deepEqual((await migrate(pool)).applied, []);
-  assert.equal((await pool.query('SELECT count(*)::int AS count FROM shop_products')).rows[0].count, 0);
+  assert.equal((await pool.query('SELECT count(*)::int AS count FROM shop_products')).rows[0].count, 8);
 
   pool = await database.reconnect();
   assert.deepEqual((await migrate(pool)).applied, []);

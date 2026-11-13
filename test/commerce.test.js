@@ -33,9 +33,13 @@ async function setup(t) {
   return { pool, request, signup, product };
 }
 
-test('empty catalog and owned collections work without inserting demo seeds', integrationTestOptions, async (t) => {
+test('demo catalog is available while owned collections start empty', integrationTestOptions, async (t) => {
   const { request, signup } = await setup(t);
-  assert.deepEqual((await request('/shop/products')).body.data, { items: [], nextCursor: null });
+  const catalog = (await request('/shop/products')).body.data;
+  assert.equal(catalog.items.length, 8);
+  assert.equal(catalog.nextCursor, null);
+  assert.equal(catalog.items[0].name, '아이스 아메리카노');
+  assert.equal(catalog.items[0].imageUrl, '/shop/iced-americano.jpg');
   assert.equal((await request('/coupons')).status, 401);
   const { cookie } = await signup('카탈로그');
   assert.deepEqual((await request('/coupons', { cookie })).body.data, { items: [], nextCursor: null });
@@ -87,7 +91,7 @@ test('different concurrent purchases cannot overspend and history matches the re
 
 test('catalog cursor follows sort order and rejects invalid pagination', integrationTestOptions, async (t) => {
   const { request, product } = await setup(t);
-  await product(100, 10); await product(200, -5); await product(300, 1);
+  await product(100, -10); await product(200, -30); await product(300, -20);
   const prices = [];
   let cursor = null;
   do {
@@ -96,7 +100,7 @@ test('catalog cursor follows sort order and rejects invalid pagination', integra
     prices.push(result.body.data.items[0].pricePoints);
     cursor = result.body.data.nextCursor;
   } while (cursor);
-  assert.deepEqual(prices, [200, 300, 100]);
+  assert.deepEqual(prices, [200, 300, 100, 2000, 2600, 1800, 1200, 1500, 1000, 2000, 5000]);
   assert.equal((await request('/shop/products?limit=0')).status, 400);
   assert.equal((await request('/shop/products?cursor=invalid')).status, 400);
 });
